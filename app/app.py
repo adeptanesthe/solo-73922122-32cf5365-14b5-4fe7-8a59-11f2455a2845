@@ -9,7 +9,7 @@ from typing import Any
 from flask import (Flask, flash, g, redirect, render_template, request, url_for)
 
 from . import ledger
-from .ledger import LedgerError, cumulative_payable
+from .ledger import LedgerError
 
 DB_PATH = os.environ.get("VAULT_DB_PATH", "/data/vault.db")
 
@@ -122,31 +122,19 @@ def create_app(db_path: str | None = None) -> Flask:
         except LedgerError as e:
             flash(str(e), "err")
             return redirect(url_for("index"))
+        # 默认只显示余额：order_metrics 的批次记录读取量有固定上限（≤2 行，
+        # 另含纯索引定位），与历史批次数无关。逐批明细仅在显式打开时查询，
+        # 此时才按相交区间读取逐批记录。
         m = ledger.order_metrics(db, order)
         st = state_or_none()
-        batches = db.execute(
-            "SELECT * FROM sealed_batches WHERE end_global > ? AND start_global < ? ORDER BY seq",
-            (order["start_share"], order["end_share"]),
-        ).fetchall()
-        per_batch = []
-        for b in batches:
-            # 与封批同口径：本批累计序列上订单边界点的 floor 之差
-            pos_before, pos_after = ledger.batch_positions(
-                order["start_share"], order["end_share"],
-                b["start_global"], b["end_global"])
-            shares = max(0, min(order["end_share"], b["end_global"]) -
-                         max(order["start_share"], b["start_global"]))
-            per_batch.append({
-                "batch_no": b["batch_no"],
-                "shares": shares,
-                "payable": cumulative_payable(pos_after, b["price_nav"], b["price_shares"])
-                           - cumulative_payable(pos_before, b["price_nav"], b["price_shares"]),
-            })
+        show_detail = request.args.get("detail") == "1"
+        per_batch = ledger.order_batch_details(db, order) if show_detail else []
         claims = db.execute(
             "SELECT * FROM claims WHERE order_id = ? ORDER BY id", (order["id"],)
-        ).fetchall()
+        ).fetchall() if show_detail else []
         return render_template("order.html", m=m, st=st,
-                               per_batch=per_batch, claims=claims)
+                               per_batch=per_batch, claims=claims,
+                               show_detail=show_detail)
 
     # ---------------- 领取 ----------------
     @app.route("/claim", methods=["POST"])

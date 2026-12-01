@@ -71,6 +71,13 @@ def main() -> int:
     r = client.get("/orders/A001")
     check("详情页 200", r.status_code == 200)
     check("显示未兑 10000", "未兑份额</dt><dd>10000" in r.get_data(as_text=True))
+    check("默认先显示余额（待领金额）", "待领金额</dt>" in r.get_data(as_text=True))
+    check("默认不展开逐批明细", "打开分批明细" in r.get_data(as_text=True)
+          and "本批兑付份额" not in r.get_data(as_text=True))
+    r = client.get("/orders/A001?detail=1")
+    body = r.get_data(as_text=True)
+    check("带 detail=1 展开逐批明细", "本批兑付份额" in body and "B0001" in body)
+    check("明细页可收起", "收起明细" in body)
     r = client.get("/orders/NOPE", follow_redirects=True)
     check("未知单号跳转提示", "找不到单号" in r.get_data(as_text=True))
     r = client.post("/claim", data={"order_no": "A001", "amount": "50000"},

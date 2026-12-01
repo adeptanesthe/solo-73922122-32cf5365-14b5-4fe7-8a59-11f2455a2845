@@ -14,6 +14,13 @@
    累计应付只在“本批累计兑付份额”这一条序列（零点为批起点）上 floor 一次，
    单内不二次 floor；故各单应付之和恒等于整批应付，floor 零头归本批最后触达单。
    全局兑付游标停在末单中间时，该单未兑份额自然继续排在队首。
+5. 单笔余额查询的批次记录读取量有固定上限（BALANCE_BATCH_ROW_READ_CAP=2）：
+   批次在全局份额轴上首尾无缝拼接，与一张订单相交的批次必为连续 seq 区间，
+   其中只有首、尾两批可能与订单部分相交，中间批次全部整批落在单内。
+   sealed_batches.payable_cum 存按 seq 的整批应付前缀和，中间段贡献 =
+   首尾两行 payable_cum 之差；两次索引定位（end_global / start_global）只取
+   rowid 不算批次记录读取，真正读出参与计算的批次行至多 2 行，与总批数无关。
+   逐批明细只在订单页显式打开“分批明细”时才查询。
 """
 
 from __future__ import annotations
@@ -26,6 +33,10 @@ from typing import Any, Iterator
 
 class LedgerError(Exception):
     """业务校验失败（调用方应当原样把消息展示给操作员）。"""
+
+
+# 计算单笔余额时，除纯索引定位外允许读取的批次记录数固定上限。
+BALANCE_BATCH_ROW_READ_CAP = 2
 
 
 SCHEMA = """
@@ -58,6 +69,7 @@ CREATE TABLE IF NOT EXISTS sealed_batches (
     start_global    INTEGER NOT NULL,         -- 本批兑付前的全局游标
     end_global      INTEGER NOT NULL,         -- 本批兑付后的全局游标
     payable         INTEGER NOT NULL,         -- 本批整批应付（向下取整结果）
+    payable_cum     INTEGER NOT NULL,         -- 截至本批（含）的整批应付前缀和
     nav_after       INTEGER NOT NULL,         -- 划款后的净资产
     shares_after    INTEGER NOT NULL,         -- 注销后的总份额
     created_at      TEXT NOT NULL
@@ -74,6 +86,11 @@ CREATE INDEX IF NOT EXISTS idx_orders_queue
     ON redemption_orders(start_share);
 CREATE INDEX IF NOT EXISTS idx_claims_order
     ON claims(order_id);
+-- 单笔余额定位用：只取 rowid 的覆盖索引，不算批次记录读取。
+CREATE INDEX IF NOT EXISTS idx_batches_end_global
+    ON sealed_batches(end_global);
+CREATE INDEX IF NOT EXISTS idx_batches_start_global
+    ON sealed_batches(start_global);
 """
 
 
@@ -88,7 +105,31 @@ def connect(db_path: str) -> sqlite3.Connection:
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA busy_timeout = 30000")
     conn.executescript(SCHEMA)
+    _migrate_legacy(conn)
     return conn
+
+
+def _migrate_legacy(conn: sqlite3.Connection) -> None:
+    """旧版 SQLite 账（无 payable_cum 列）原地升级，数据原样保留。
+
+    新增列后按 seq 顺序一次性回填整批应付前缀和，并补齐定位索引；
+    迁移只在连接建立时发生一次，之后所有单笔余额查询都走固定上限读法。
+    重置后旧行被清空，新封批在写入时自带 payable_cum，无需再迁移。
+    """
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(sealed_batches)")}
+    if "payable_cum" in cols:
+        return
+    conn.execute("ALTER TABLE sealed_batches ADD COLUMN payable_cum INTEGER NOT NULL DEFAULT 0")
+    running = 0
+    for r in conn.execute("SELECT id, payable FROM sealed_batches ORDER BY seq"):
+        running += r["payable"]
+        conn.execute("UPDATE sealed_batches SET payable_cum = ? WHERE id = ?",
+                     (running, r["id"]))
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_batches_end_global "
+                 "ON sealed_batches(end_global)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_batches_start_global "
+                 "ON sealed_batches(start_global)")
+    conn.commit()
 
 
 @contextmanager
@@ -303,14 +344,19 @@ def seal_batch(conn: sqlite3.Connection, cash_cap: int, batch_no: str | None = N
     if nav_after < 0 or shares_after < 0:
         raise LedgerError("划转后账面为负，封批失败，账面照旧。")
 
+    # 整批应付前缀和：批次按 seq 只增不删，MAX(payable_cum) 即上一批累计值。
+    payable_cum = conn.execute(
+        "SELECT COALESCE(MAX(payable_cum), 0) AS c FROM sealed_batches"
+    ).fetchone()["c"] + payable
+
     with transaction(conn):
         conn.execute(
             "INSERT INTO sealed_batches "
             "(batch_no, seq, cash_cap, price_nav, price_shares, start_global, end_global, "
-            " payable, nav_after, shares_after, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " payable, payable_cum, nav_after, shares_after, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (batch_no, seq, cash_cap, price_nav, price_shares, start_global, end_global,
-             payable, nav_after, shares_after, _now()),
+             payable, payable_cum, nav_after, shares_after, _now()),
         )
         conn.execute(
             "UPDATE vault_state SET nav = ?, total_shares = ?, redeem_global = ?, "
@@ -327,6 +373,8 @@ def seal_batch(conn: sqlite3.Connection, cash_cap: int, batch_no: str | None = N
         "price_shares": price_shares,
         "start_global": start_global,
         "end_global": end_global,
+        "payable": payable,
+        "payable_cum": payable_cum,
         "nav_after": nav_after,
         "shares_after": shares_after,
         "orders": order_results,
@@ -337,24 +385,105 @@ def seal_batch(conn: sqlite3.Connection, cash_cap: int, batch_no: str | None = N
 # 查询
 # ---------------------------------------------------------------------------
 
+def _intersecting_batch_ids(conn: sqlite3.Connection,
+                            order_start: int, order_end: int) -> tuple[int | None, int | None]:
+    """定位与订单区间 [order_start, order_end) 相交的首尾批次 rowid。
+
+    两次查询均走 idx_batches_end_global / idx_batches_start_global 覆盖索引，
+    只取 rowid（纯索引定位，不读取批次记录本身，不计入批次记录读取上限）。
+    批次在全局份额轴上无缝拼接且只增不删，rowid 与 seq 同序，故相交批次的
+    seq 必为连续区间；首个相交批 rowid > 末个相交批 rowid 即说明没有任何
+    批次与该订单相交（该单尚未被兑付）。
+    """
+    # 首个相交批：end_global > order_start 的最小 rowid
+    first = conn.execute(
+        "SELECT id FROM sealed_batches WHERE end_global > ? "
+        "ORDER BY end_global, id LIMIT 1",
+        (order_start,),
+    ).fetchone()
+    # 末个相交批：start_global < order_end 的最大 rowid
+    last = conn.execute(
+        "SELECT id FROM sealed_batches WHERE start_global < ? "
+        "ORDER BY start_global DESC, id DESC LIMIT 1",
+        (order_end,),
+    ).fetchone()
+    first_id = first["id"] if first else None
+    last_id = last["id"] if last else None
+    if first_id is None or last_id is None or first_id > last_id:
+        return None, None
+    return first_id, last_id
+
+
+def _partial_batch_payable(b: sqlite3.Row,
+                           order_start: int, order_end: int) -> int:
+    """单个批次对该订单的应付：本批累计序列上两个 floor 值之差（与封批同口径）。"""
+    pos_before, pos_after = batch_positions(
+        order_start, order_end, b["start_global"], b["end_global"])
+    return (cumulative_payable(pos_after, b["price_nav"], b["price_shares"])
+            - cumulative_payable(pos_before, b["price_nav"], b["price_shares"]))
+
+
+def order_payable_bounded(conn: sqlite3.Connection,
+                          order: sqlite3.Row) -> dict[str, Any]:
+    """固定上限读法计算单笔累计应付。
+
+    除纯索引定位外，读出参与计算的批次记录至多 2 行（首、尾相交批）：
+      * 只有 1 个相交批：该批部分贡献；
+      * 有 ≥2 个相交批：首/尾批各自的部分贡献，加中间整批段的应付之和；
+        中间段全部整批落在订单区间内，贡献 = 末批前一批与首批前一批的
+        payable_cum（整批应付前缀和）之差，由首、尾两行直接读出。
+    返回应付额与实际读取的批次记录数（测试据此断言固定上限）。
+    """
+    first_id, last_id = _intersecting_batch_ids(
+        conn, order["start_share"], order["end_share"])
+    if first_id is None:
+        return {"payable_total": 0, "batch_rows_read": 0}
+
+    if first_id == last_id:
+        b = conn.execute(
+            "SELECT * FROM sealed_batches WHERE id = ?", (first_id,)
+        ).fetchone()
+        return {
+            "payable_total": _partial_batch_payable(
+                b, order["start_share"], order["end_share"]),
+            "batch_rows_read": 1,
+        }
+
+    rows = conn.execute(
+        "SELECT * FROM sealed_batches WHERE id IN (?, ?)", (first_id, last_id)
+    ).fetchall()
+    # 同一 IN 查询读出 2 行，批次记录读取数固定为 2。
+    by_id = {r["id"]: r for r in rows}
+    first_b, last_b = by_id[first_id], by_id[last_id]
+    first_partial = _partial_batch_payable(
+        first_b, order["start_share"], order["end_share"])
+    last_partial = _partial_batch_payable(
+        last_b, order["start_share"], order["end_share"])
+    # 中间整批段：seq 严格介于首尾之间的批次，全部整批落在单内。
+    # 末批前一批的前缀和 = 末批前缀和 − 末批整批应付（前缀和按 seq 单调），
+    # 首批本身只取部分贡献，其前缀和即首批之前所有批次的累计，二者之差
+    # 正是中间整批段的应付之和——无需再读任何批次行。
+    pred_last_cum = last_b["payable_cum"] - last_b["payable"]
+    middle_sum = pred_last_cum - first_b["payable_cum"]
+    return {
+        "payable_total": first_partial + middle_sum + last_partial,
+        "batch_rows_read": 2,
+    }
+
+
 def order_metrics(conn: sqlite3.Connection, order: sqlite3.Row) -> dict[str, Any]:
-    """按单汇总：未兑份额、待领金额、已领金额、已兑份额与应付。"""
+    """按单汇总：未兑份额、待领金额、已领金额、已兑份额与应付。
+
+    批次记录读取量固定 ≤ BALANCE_BATCH_ROW_READ_CAP（另含纯索引定位），
+    与历史批次数无关；封批一旦提交，新批次的应付立即计入本结果。
+    """
     st = require_state(conn)
     g = st["redeem_global"]
     redeemed_shares = max(0, min(g, order["end_share"]) - order["start_share"])
     unredeemed_shares = order["locked_shares"] - redeemed_shares
 
-    payable_total = 0
-    # 全批次扫描也无妨：不相交批次由 batch_positions 得到相同前后位置，差额为 0。
-    batches = conn.execute("SELECT * FROM sealed_batches ORDER BY seq").fetchall()
-    for b in batches:
-        # 与封批同一口径：本批累计序列上订单边界点的 floor 之差，单内不二次 floor。
-        pos_before, pos_after = batch_positions(
-            order["start_share"], order["end_share"],
-            b["start_global"], b["end_global"])
-        pay_before = cumulative_payable(pos_before, b["price_nav"], b["price_shares"])
-        pay_after = cumulative_payable(pos_after, b["price_nav"], b["price_shares"])
-        payable_total += pay_after - pay_before
+    bounded = order_payable_bounded(conn, order)
+    payable_total = bounded["payable_total"]
 
     claimed = conn.execute(
         "SELECT COALESCE(SUM(amount), 0) AS s FROM claims WHERE order_id = ?",
@@ -369,9 +498,47 @@ def order_metrics(conn: sqlite3.Connection, order: sqlite3.Row) -> dict[str, Any
         "payable_total": payable_total,
         "claimed_total": claimed,
         "pending_total": pending,
+        "batch_rows_read": bounded["batch_rows_read"],
         "is_head": order["start_share"] < g < order["end_share"]
                   or (g == order["start_share"] and unredeemed_shares > 0),
     }
+
+
+def order_batch_details(conn: sqlite3.Connection,
+                        order: sqlite3.Row) -> list[dict[str, Any]]:
+    """逐批明细（仅在订单页显式打开分批明细时调用）：与该单相交的每个批次。
+
+    这里允许按相交批次数读取，属于明细展示路径，不受单笔余额固定上限约束；
+    先走索引定位首尾再按区间取行，不相交批次不会被读出。
+    """
+    first_id, last_id = _intersecting_batch_ids(
+        conn, order["start_share"], order["end_share"])
+    if first_id is None:
+        return []
+    ends = conn.execute(
+        "SELECT MIN(seq) AS lo, MAX(seq) AS hi FROM sealed_batches WHERE id IN (?, ?)",
+        (first_id, last_id),
+    ).fetchone()
+    lo, hi = ends["lo"], ends["hi"]
+    out: list[dict[str, Any]] = []
+    batches = conn.execute(
+        "SELECT * FROM sealed_batches WHERE seq BETWEEN ? AND ? ORDER BY seq",
+        (lo, hi),
+    ).fetchall()
+    for b in batches:
+        pos_before, pos_after = batch_positions(
+            order["start_share"], order["end_share"],
+            b["start_global"], b["end_global"])
+        shares = max(0, min(order["end_share"], b["end_global"]) -
+                     max(order["start_share"], b["start_global"]))
+        out.append({
+            "batch_no": b["batch_no"],
+            "seq": b["seq"],
+            "shares": shares,
+            "payable": (cumulative_payable(pos_after, b["price_nav"], b["price_shares"])
+                        - cumulative_payable(pos_before, b["price_nav"], b["price_shares"])),
+        })
+    return out
 
 
 def get_order(conn: sqlite3.Connection, order_no: str) -> sqlite3.Row:
@@ -404,7 +571,13 @@ def list_claims(conn: sqlite3.Connection) -> list[sqlite3.Row]:
 # ---------------------------------------------------------------------------
 
 def claim(conn: sqlite3.Connection, order_no: str, amount: int) -> dict[str, Any]:
-    """领取：只付已划出（已封批）而尚未领取的款。"""
+    """领取：只付已划出（已封批）而尚未领取的款。
+
+    余额与封批账同口径：order_metrics 直接读已提交的批次前缀和，封批一生效
+    新增应付立刻可领；任何一笔领取都先按同一份账面算余额，再在同一个事务里
+    写流水并扣款。超额领取在进入写事务前即拒绝；即使并发竞争，扣款语句的
+    WHERE 守卫也会让余额不足时 0 行命中并整体回滚——绝不留下半笔领取。
+    """
     if not isinstance(amount, int) or amount <= 0:
         raise LedgerError("领取金额必须是正整数（最小单位）。")
     order = get_order(conn, order_no)
@@ -421,9 +594,13 @@ def claim(conn: sqlite3.Connection, order_no: str, amount: int) -> dict[str, Any
             "INSERT INTO claims (order_id, amount, created_at) VALUES (?, ?, ?)",
             (order["id"], amount, _now()),
         )
-        conn.execute(
-            "UPDATE vault_state SET payable_balance = payable_balance - ? WHERE id = 1",
-            (amount,),
+        # SQL 级守卫：余额不足时 0 行命中，事务回滚，流水与扣款都不落账。
+        upd = conn.execute(
+            "UPDATE vault_state SET payable_balance = payable_balance - ? "
+            "WHERE id = 1 AND payable_balance >= ?",
+            (amount, amount),
         )
+        if upd.rowcount != 1:
+            raise LedgerError("金库待领款余额不足，拒绝领取，整笔退回。")
     return {"claim_id": cur.lastrowid, "order_no": order_no, "amount": amount,
             "pending_after": m["pending_total"] - amount}
