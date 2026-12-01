@@ -1,0 +1,59 @@
+{% extends "base.html" %}
+{% block body %}
+<p><a href="{{ url_for('index') }}">← 返回总览</a></p>
+
+<div class="grid">
+  <div class="card">
+    <h2>订单 {{ m.order_no }} · 按单查询</h2>
+    <dl class="kv">
+      <dt>锁定份额</dt><dd>{{ m.locked_shares }}</dd>
+      <dt>已兑份额</dt><dd>{{ m.redeemed_shares }}</dd>
+      <dt>未兑份额</dt><dd>{{ m.unredeemed_shares }}</dd>
+      <dt>累计应付（已划出）</dt><dd>{{ m.payable_total }}</dd>
+      <dt>已领金额</dt><dd>{{ m.claimed_total }}</dd>
+      <dt>待领金额</dt><dd><strong>{{ m.pending_total }}</strong></dd>
+    </dl>
+    <p class="hint">领取只付已划出（已封批）而尚未领取的款；未兑付份额对应的款不存在，不能领。</p>
+  </div>
+
+  <div class="card">
+    <h2>办理领取</h2>
+    <form method="post" action="{{ url_for('make_claim') }}">
+      <input type="hidden" name="order_no" value="{{ m.order_no }}">
+      <label>领取金额（最小单位正整数，≤ 待领 {{ m.pending_total }}）</label>
+      <input type="number" name="amount" min="1" max="{{ m.pending_total }}" step="1"
+             required {% if m.pending_total == 0 %}disabled{% endif %}>
+      <button type="submit" {% if m.pending_total == 0 %}disabled{% endif %}>领取</button>
+    </form>
+    {% if m.pending_total == 0 %}<p class="hint">该单当前没有可领取的款项。</p>{% endif %}
+  </div>
+
+  <div class="card full">
+    <h2>各批次对该单的兑付与应付（前后累计应付之差）</h2>
+    {% if per_batch %}
+    <table>
+      <thead><tr><th>批次</th><th>本批兑付份额</th><th>本批应付金额</th></tr></thead>
+      <tbody>
+      {% for r in per_batch %}
+        <tr><td>{{ r.batch_no }}</td><td>{{ r.shares }}</td><td>{{ r.payable }}</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    {% else %}<p class="muted">该单尚未在任何批次中被兑付。</p>{% endif %}
+  </div>
+
+  <div class="card full">
+    <h2>领取流水</h2>
+    {% if claims %}
+    <table>
+      <thead><tr><th>#</th><th>金额</th><th>时间(UTC)</th></tr></thead>
+      <tbody>
+      {% for c in claims %}
+        <tr><td>{{ c.id }}</td><td>{{ c.amount }}</td><td>{{ c.created_at }}</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    {% else %}<p class="muted">暂无领取流水。</p>{% endif %}
+  </div>
+</div>
+{% endblock %}

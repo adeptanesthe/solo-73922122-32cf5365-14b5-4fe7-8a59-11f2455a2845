@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>代币金库赎回排队演练</title>
+<style>
+  :root { --line:#d9dee7; --ink:#1f2733; --muted:#667085; --brand:#1d4ed8;
+          --ok-bg:#ecfdf3; --ok-ink:#067647; --err-bg:#fef3f2; --err-ink:#b42318; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: "PingFang SC","Microsoft YaHei","Noto Sans CJK SC",
+         "Segoe UI",sans-serif; color:var(--ink); background:#f5f7fa; line-height:1.55; }
+  header { background:#0f1b33; color:#fff; padding:16px 28px; }
+  header h1 { margin:0; font-size:20px; }
+  header p { margin:4px 0 0; color:#b9c2d6; font-size:13px; }
+  main { max-width:1080px; margin:22px auto; padding:0 18px 60px; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(320px,1fr)); gap:16px; }
+  .card { background:#fff; border:1px solid var(--line); border-radius:10px; padding:16px 18px; }
+  .card h2 { margin:0 0 12px; font-size:15px; color:var(--brand); }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th,td { border-bottom:1px solid var(--line); padding:7px 8px; text-align:right; white-space:nowrap; }
+  th:first-child,td:first-child { text-align:left; }
+  th { color:var(--muted); font-weight:600; background:#fafbfd; }
+  tr:last-child td { border-bottom:none; }
+  label { display:block; font-size:12px; color:var(--muted); margin:8px 0 3px; }
+  input[type=text],input[type=number] { width:100%; padding:8px 10px; border:1px solid var(--line);
+         border-radius:7px; font-size:14px; }
+  button { margin-top:12px; background:var(--brand); color:#fff; border:0; border-radius:7px;
+           padding:9px 16px; font-size:14px; cursor:pointer; }
+  button.secondary { background:#475467; }
+  button:hover { filter:brightness(1.08); }
+  .flash { border-radius:9px; padding:11px 15px; margin:0 0 16px; font-size:13.5px; white-space:pre-wrap; }
+  .flash.ok { background:var(--ok-bg); color:var(--ok-ink); border:1px solid #a6f4c5; }
+  .flash.err { background:var(--err-bg); color:var(--err-ink); border:1px solid #fda29b; }
+  .kv { display:grid; grid-template-columns:auto 1fr; gap:4px 18px; font-size:13.5px; }
+  .kv dt { color:var(--muted); } .kv dd { margin:0; text-align:right; font-variant-numeric:tabular-nums; }
+  .muted { color:var(--muted); font-size:12px; }
+  .tag { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px;
+         background:#eff4ff; color:var(--brand); }
+  .tag.warn { background:#fffaeb; color:#b54708; }
+  a { color:var(--brand); text-decoration:none; }
+  a:hover { text-decoration:underline; }
+  .full { grid-column:1/-1; }
+  .hint { font-size:12px; color:var(--muted); margin-top:6px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>代币金库 · 现金不足按排队顺序赎回演练</h1>
+  <p>金额与份额均为最小单位整数 · 锁价按封批前净资产/总份额分数保存 · 累计应付向下取整 · 数据落地 SQLite（离线）</p>
+</header>
+<main>
+  {% with messages = get_flashed_messages(with_categories=true) %}
+    {% for cat, msg in messages %}
+      <div class="flash {{ cat }}">{{ msg }}</div>
+    {% endfor %}
+  {% endwith %}
+  {% block body %}{% endblock %}
+</main>
+</body>
+</html>

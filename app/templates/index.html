@@ -1,0 +1,150 @@
+{% extends "base.html" %}
+{% block body %}
+
+{% if not st %}
+<div class="card">
+  <h2>第一步：建账（期初净资产 / 总份额）</h2>
+  <form method="post" action="{{ url_for('init_vault') }}">
+    <label>期初净资产（金额最小单位，非负整数）</label>
+    <input type="number" name="init_nav" min="0" step="1" required placeholder="例如 1000003">
+    <label>总份额（份额最小单位，正整数）</label>
+    <input type="number" name="init_shares" min="1" step="1" required placeholder="例如 100000">
+    <button type="submit">建账</button>
+  </form>
+  <hr style="border:0;border-top:1px solid var(--line);margin:16px 0">
+  <form method="post" action="{{ url_for('load_sample') }}">
+    <button type="submit" class="secondary">一键载入内置演练样例</button>
+  </form>
+  <p class="hint">样例：净资产 1,000,003、份额 100,000（单价非整数，便于观察向下取整），
+     队列 A001=30,000 份、A002=50,000 份、A003=20,000 份。</p>
+</div>
+{% else %}
+<div class="grid">
+
+  <div class="card">
+    <h2>账面状态（单行账务）</h2>
+    <dl class="kv">
+      <dt>期初净资产</dt><dd>{{ st.init_nav }}</dd>
+      <dt>期初总份额</dt><dd>{{ st.init_shares }}</dd>
+      <dt>当前净资产</dt><dd>{{ st.nav }}</dd>
+      <dt>当前有效份额</dt><dd>{{ st.total_shares }}</dd>
+      <dt>累计已兑付份额游标</dt><dd>{{ st.redeem_global }}</dd>
+      <dt>已划出待领款余额</dt><dd>{{ st.payable_balance }}</dd>
+    </dl>
+    <p class="hint">净资产 = 未划款头寸；待领款已从净资产划出，等待订单领取。</p>
+  </div>
+
+  <div class="card">
+    <h2>登记带单号的已锁份额（入队尾）</h2>
+    <form method="post" action="{{ url_for('create_order') }}">
+      <label>单号</label>
+      <input type="text" name="order_no" required placeholder="例如 A004">
+      <label>已锁份额（最小单位正整数）</label>
+      <input type="number" name="locked_shares" min="1" step="1" required>
+      <button type="submit">登记入队</button>
+    </form>
+  </div>
+
+  <div class="card">
+    <h2>封批（填现金上限，按队首尽量多兑）</h2>
+    <form method="post" action="{{ url_for('seal') }}">
+      <label>现金上限（金额最小单位，非负整数）</label>
+      <input type="number" name="cash_cap" min="0" step="1" required>
+      <button type="submit">封批</button>
+    </form>
+    <p class="hint">锁价 = 封批前净资产 ÷ 封批前总份额（分数保存）；
+       最大兑付份额由 floor(s·分子/分母) ≤ 现金上限 反解；
+       整批应付为 0 或任何校验失败时回滚，账面照旧。</p>
+  </div>
+
+  <div class="card full">
+    <h2>赎回队列（按单号查未兑 / 待领 / 已领）</h2>
+    {% if orders %}
+    <table>
+      <thead><tr>
+        <th>单号</th><th>锁定份额</th><th>已兑份额</th><th>未兑份额</th>
+        <th>累计应付</th><th>已领金额</th><th>待领金额</th><th>状态</th><th></th>
+      </tr></thead>
+      <tbody>
+      {% for o in orders %}
+        <tr>
+          <td>{{ o.order_no }}</td>
+          <td>{{ o.locked_shares }}</td>
+          <td>{{ o.redeemed_shares }}</td>
+          <td>{{ o.unredeemed_shares }}</td>
+          <td>{{ o.payable_total }}</td>
+          <td>{{ o.claimed_total }}</td>
+          <td>{{ o.pending_total }}</td>
+          <td>{% if o.unredeemed_shares == 0 %}<span class="tag">已兑清</span>
+              {% elif o.is_head %}<span class="tag warn">队首（含未兑）</span>
+              {% else %}<span class="tag">排队中</span>{% endif %}</td>
+          <td><a href="{{ url_for('order_detail', order_no=o.order_no) }}">详情 / 领取</a></td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    {% else %}<p class="muted">尚未登记任何订单。</p>{% endif %}
+  </div>
+
+  <div class="card full">
+    <h2>封批历史（每批仅 1 行账务，不随批内申请笔数增长）</h2>
+    {% if batches %}
+    <table>
+      <thead><tr>
+        <th>批次</th><th>现金上限</th><th>锁价（分子/分母）</th>
+        <th>兑付前游标</th><th>兑付后游标</th><th>兑付份额</th>
+        <th>整批应付</th><th>批后净资产</th><th>批后份额</th><th>时间(UTC)</th>
+      </tr></thead>
+      <tbody>
+      {% for b in batches %}
+        <tr>
+          <td>{{ b.batch_no }}</td>
+          <td>{{ b.cash_cap }}</td>
+          <td>{{ b.price_nav }} / {{ b.price_shares }}</td>
+          <td>{{ b.start_global }}</td>
+          <td>{{ b.end_global }}</td>
+          <td>{{ b.end_global - b.start_global }}</td>
+          <td>{{ b.payable }}</td>
+          <td>{{ b.nav_after }}</td>
+          <td>{{ b.shares_after }}</td>
+          <td>{{ b.created_at }}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    {% else %}<p class="muted">还没有封批记录。</p>{% endif %}
+  </div>
+
+  <div class="card full">
+    <h2>最近领取记录</h2>
+    {% if claims %}
+    <table>
+      <thead><tr><th>单号</th><th>领取金额</th><th>时间(UTC)</th></tr></thead>
+      <tbody>
+      {% for c in claims %}
+        <tr><td>{{ c.order_no }}</td><td>{{ c.amount }}</td><td>{{ c.created_at }}</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    {% else %}<p class="muted">还没有领取记录。</p>{% endif %}
+  </div>
+
+  <div class="card">
+    <h2>重置演练（危险操作）</h2>
+    <form method="post" action="{{ url_for('init_vault') }}"
+          onsubmit="return confirm('将清空全部账册并重新建账，确定？')">
+      <label>新的期初净资产</label>
+      <input type="number" name="init_nav" min="0" step="1" required>
+      <label>新的总份额</label>
+      <input type="number" name="init_shares" min="1" step="1" required>
+      <button type="submit" class="secondary">清空并重新建账</button>
+    </form>
+    <form method="post" action="{{ url_for('load_sample') }}"
+          onsubmit="return confirm('将清空当前数据并载入样例，确定？')">
+      <button type="submit" class="secondary">重置为内置样例</button>
+    </form>
+  </div>
+
+</div>
+{% endif %}
+{% endblock %}

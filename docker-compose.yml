@@ -1,0 +1,16 @@
+services:
+  vault-web:
+    build: .
+    image: token-vault-redemption-drill:latest
+    container_name: token-vault-drill
+    ports:
+      - "8000:8000"
+    volumes:
+      - vault-data:/data
+    environment:
+      VAULT_DB_PATH: /data/vault.db
+      VAULT_SECRET_KEY: offline-drill-secret
+    restart: unless-stopped
+
+volumes:
+  vault-data:
